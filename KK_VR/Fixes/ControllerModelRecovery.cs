@@ -22,6 +22,7 @@ namespace KK_VR.Fixes
         {
             internal RecoveryState State = new RecoveryState();
             internal TrackedRoutine Routine;
+            internal MonoBehaviour Host;
             internal int StartedFrame;
             internal bool WaitReported;
         }
@@ -31,6 +32,7 @@ namespace KK_VR.Fixes
         private static BepInEx.Logging.ManualLogSource Logger { get { return VRPlugin.Logger; } }
         private Harmony harmony;
         private MethodInfo updateModel;
+        private MethodInfo loadModel;
         private MethodInfo setName;
         private MethodInfo rescanDevice;
         private MethodInfo assignDevice;
@@ -55,6 +57,7 @@ namespace KK_VR.Fixes
             {
                 RequireHash(typeof(SteamVR_RenderModel).Assembly.Location, "4753cec2d86ebeac4fb198e6d786370386c69fb1eee5f1cc044a224b67f96643");
                 updateModel = Required(typeof(SteamVR_RenderModel), "UpdateModel", Type.EmptyTypes);
+                loadModel = Required(typeof(SteamVR_RenderModel), "SetModelAsync", new Type[] { typeof(string) });
                 setName = AccessTools.PropertySetter(typeof(SteamVR_RenderModel), "renderModelName");
                 if (setName == null) throw new MissingMethodException("renderModelName setter");
                 rescanDevice = Required(typeof(SteamVR_ControllerManager), "OnDeviceConnected", new Type[] { typeof(int), typeof(bool) });
@@ -66,6 +69,7 @@ namespace KK_VR.Fixes
                 Patch(typeof(SteamVR_RenderModel), "SetModel", new Type[] { typeof(string) }, "ModelBuilt", false);
                 Patch(typeof(SteamVR_RenderModel), "OnDisable", Type.EmptyTypes, "ModelDisabled", true);
                 Patch(typeof(SteamVR_RenderModel), "OnEnable", Type.EmptyTypes, "ModelEnabled", true);
+                Patch(typeof(SteamVR_RenderModel), "UpdateModel", Type.EmptyTypes, "HostHiddenModel", true);
                 Logger.LogInfo("Recovery hooks installed; maxRetries=3, timeout=10s; integrated into MainGameVR; original VRGIN unchanged.");
             }
             catch (Exception error)
@@ -133,16 +137,18 @@ namespace KK_VR.Fixes
             {
                 TrackedRoutine previous = watch.Routine;
                 watch.Routine = null;
-                model.StopCoroutine(previous);
+                (watch.Host ?? model).StopCoroutine(previous);
                 previous.Dispose();
             }
             watch.State.Begin(name, Time.realtimeSinceStartup, (int)model.index);
             watch.StartedFrame = Time.frameCount;
             watch.WaitReported = false;
+            watch.Host = CanHostHiddenModel(model) ? (MonoBehaviour)this : model;
             TrackedRoutine tracked = null;
             tracked = new TrackedRoutine(routine,
                 delegate { if (watch.Routine == tracked) watch.State.Interrupt(); },
-                delegate(Exception error) { Logger.LogError("Model coroutine exception: " + name + " " + error); });
+                delegate(Exception error) { Logger.LogError("Model coroutine exception: " + name + " " + error); },
+                watch.Host == this ? (Func<bool>)(delegate { return CanHostHiddenModel(model) && BlockedReason(model) == null; }) : null);
             watch.Routine = tracked;
             routine = tracked;
             Logger.LogInfo("Load started: index=" + (int)model.index + " model=" + name + " retry=" + watch.State.Attempts);
@@ -178,7 +184,7 @@ namespace KK_VR.Fixes
         private static string BlockedReason(SteamVR_RenderModel model)
         {
             if (!model.enabled) return "component-disabled";
-            if (!model.gameObject.activeInHierarchy) return "inactive-hierarchy";
+            if (!model.gameObject.activeInHierarchy && (active == null || !active.CanHostHiddenModel(model))) return "inactive-hierarchy";
             if (OpenVR.System == null) return "runtime-unavailable";
             uint index = (uint)model.index;
             if (index == 0 || index == UInt32.MaxValue || !OpenVR.System.IsTrackedDeviceConnected(index)) return "disconnected";
@@ -206,7 +212,7 @@ namespace KK_VR.Fixes
             {
                 TrackedRoutine previous = watch.Routine;
                 watch.Routine = null;
-                model.StopCoroutine(previous);
+                (watch.Host ?? model).StopCoroutine(previous);
                 previous.Dispose();
             }
             watch.State.Retrying(Time.realtimeSinceStartup);
@@ -282,6 +288,8 @@ namespace KK_VR.Fixes
             string status = role + " desired=" + wanted + " tracker=" + (int)owner.Tracking.index + " model=" + (int)owner.Model.index
                 + " role=" + valid + " pose=" + snapshot.PoseValid + " active=" + snapshot.Active + " trackingEnabled=" + snapshot.TrackingEnabled
                 + " trackingValid=" + snapshot.TrackingValid + " tool=" + snapshot.ToolEnabled + " modelPending=" + snapshot.ModelPending
+                + " modelSelfActive=" + owner.Model.gameObject.activeSelf + " modelActive=" + owner.Model.gameObject.activeInHierarchy
+                + " modelEnabled=" + owner.Model.enabled + " loadHost=" + (watch != null && watch.Host == this ? "recovery" : "native")
                 + " input=" + snapshot.InputAvailable + " paused=" + snapshot.Paused + " locked=" + snapshot.Locked + " fault=" + snapshot.Fault;
             string previous;
             if (heartbeat || !lastControllerState.TryGetValue(owner, out previous) || previous != status)
@@ -326,6 +334,8 @@ namespace KK_VR.Fixes
                     rescanDevice.Invoke(manager, new object[] { (int)index, true });
                     manager.Refresh();
                     if (!owner.Tracking.enabled) owner.Tracking.enabled = true;
+                    // HandHolder隐藏的Model不接收层级广播；显式调用原生分配，不激活隐藏模型。
+                    if ((uint)owner.Model.index != index) owner.Model.SetDeviceIndex((int)index);
                     break;
                 case ControllerFault.TrackingDisabled:
                 case ControllerFault.TrackingInvalid:
@@ -343,6 +353,43 @@ namespace KK_VR.Fixes
                     watch.StartedFrame = Time.frameCount;
                     break;
             }
+        }
+
+        // 仅自身隐藏、父控制器活动的原生模型需要转移协程宿主；不放行断连/错角色。
+        private bool CanHostHiddenModel(SteamVR_RenderModel model)
+        {
+            if (model == null || !model.enabled || model.gameObject.activeSelf || !IsOwnedModel(model)) return false;
+            Controller owner = model.GetComponentInParent<Controller>();
+            return owner.gameObject.activeInHierarchy && owner.Tracking != null && owner.Tracking.index == model.index
+                && owner.ActiveTool != null && owner.ActiveTool.GetType().FullName == "KK_VR.Controls.GameplayTool";
+        }
+
+        private static bool HostHiddenModel(SteamVR_RenderModel __instance)
+        {
+            if (active == null || !active.CanHostHiddenModel(__instance)) return true;
+            try { active.LoadHiddenModel(__instance); }
+            catch (Exception error) { Logger.LogError("Hidden model load failed: " + error); }
+            return false;
+        }
+
+        private void LoadHiddenModel(SteamVR_RenderModel model)
+        {
+            string blocked = BlockedReason(model);
+            if (blocked != null) { Logger.LogWarning("Hidden model waiting: index=" + (int)model.index + " reason=" + blocked); return; }
+            var system = OpenVR.System;
+            var error = ETrackedPropertyError.TrackedProp_Success;
+            uint size = system.GetStringTrackedDeviceProperty((uint)model.index, ETrackedDeviceProperty.Prop_RenderModelName_String, null, 0, ref error);
+            if (size <= 1) return;
+            var buffer = new System.Text.StringBuilder((int)size);
+            system.GetStringTrackedDeviceProperty((uint)model.index, ETrackedDeviceProperty.Prop_RenderModelName_String, buffer, size, ref error);
+            if (error != ETrackedPropertyError.TrackedProp_Success || String.IsNullOrEmpty(buffer.ToString())) return;
+            string name = buffer.ToString();
+            if (model.renderModelName == name) return;
+            setName.Invoke(model, new object[] { name });
+            // 原IEnumerator仍执行SetModel和原RenderModelLoaded事件；只改变调度者，模型保持隐藏。
+            IEnumerator routine = (IEnumerator)loadModel.Invoke(model, new object[] { name });
+            StartCoroutine(routine);
+            Logger.LogInfo("Hidden model load hosted: index=" + (int)model.index + " model=" + name);
         }
 
         private void OnDestroy()
@@ -580,6 +627,7 @@ namespace KK_VR.Fixes
         private readonly IEnumerator inner;
         private readonly Action stopped;
         private readonly Action<Exception> failed;
+        private readonly Func<bool> usable;
         private bool disposed;
 
         internal TrackedRoutine(IEnumerator inner, Action stopped, Action<Exception> failed)
@@ -590,12 +638,17 @@ namespace KK_VR.Fixes
             this.failed = failed;
         }
 
+        internal TrackedRoutine(IEnumerator inner, Action stopped, Action<Exception> failed, Func<bool> usable)
+            : this(inner, stopped, failed) { this.usable = usable; }
+
         public object Current { get { return inner.Current; } }
 
         public bool MoveNext()
         {
             try
             {
+                // 活跃宿主不应让隐藏模型在父控制器停用/断连后继续完成旧加载。
+                if (usable != null && !usable()) { Dispose(); return false; }
                 bool more = inner.MoveNext();
                 if (!more) Dispose();
                 return more;

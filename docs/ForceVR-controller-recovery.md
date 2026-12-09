@@ -1,6 +1,8 @@
 # KK ForceVR controller recovery
 
-Based on KK_VR 2.7.1 (`90b37eb999ae136ec77e14c82e3a039b174fc1de`); the patched KK plugin is 2.7.1.5.
+2.7.1.6 fixes late assignment of the hidden native controller model. ForceVR's HandHolder intentionally hides that object before all devices are ready; hierarchy broadcasts skip it, and an inactive object cannot run its loader coroutine. Recovery now explicitly uses the native model's SetDeviceIndex and hosts its original SetModelAsync on the active recovery component. The model stays hidden, and the original completion event initializes the tool. A fifth hook redirects only eligible owned hidden models; loss of parent/device ownership cancels the hosted coroutine and retries through the correct scheduler. No forced visibility/tool activation or synthetic completion is used. The same managed lifecycle fixture reproduces the .5 failure (4 assertions) and passes the .6 repair/cancellation/retry/exhaustion cases (33 assertions). Five real-DLL hooks, 29 model assertions, 1,084 controller/logging assertions and 1,387,008 model-state comparisons pass. Green-background methods are unchanged. This .6 build requires a new headset test, especially left Y/menu and trigger; the .5 acceptance below is historical.
+
+Based on KK_VR 2.7.1 (`90b37eb999ae136ec77e14c82e3a039b174fc1de`); the patched KK plugin is 2.7.1.6.
 
 Fixes interrupted controller model loading during Steam Link startup, where missing native completion callbacks leave gameplay tools unavailable.
 
