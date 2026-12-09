@@ -1,10 +1,12 @@
 # KK ForceVR controller recovery
 
-Based on KK_VR 2.7.1 (`90b37eb999ae136ec77e14c82e3a039b174fc1de`); the patched KK plugin is 2.7.1.4.
+Based on KK_VR 2.7.1 (`90b37eb999ae136ec77e14c82e3a039b174fc1de`); the patched KK plugin is 2.7.1.5.
 
 Fixes interrupted controller model loading during Steam Link startup, where missing native completion callbacks leave gameplay tools unavailable.
 
-Only `KK_VR/VRPlugin.cs` and `KK_VR/Fixes/ControllerModelRecovery.cs` change production code. The latter retries the original model loader at most three times per model/device. Model assets can load while a loading overlay or dashboard owns input; active, connected physical controllers with current hand roles are required.
+`KK_VR/VRPlugin.cs` starts the local components; `KK_VR/Fixes/ControllerModelRecovery.cs` retries the original model loader at most three times per model/device. Model assets can load while a loading overlay or dashboard owns input; active, connected physical controllers with current hand roles are required.
+
+2.7.1.5 adds only `KK_VR/Fixes/ChromaKeyBackground.cs` and its startup call: while the H-scene map is hidden (the original 6-key toggle), the VR camera uses opaque `#00FF00`, matching SteamVR's green key option. Showing the map or leaving the scene releases the override, respecting a replacement scene camera and native skybox changes. The non-VR camera, map toggle, input bindings and controller-recovery source are unchanged. Choose green in SteamVR's per-app Key Content settings too. Fifteen offline state checks and an exact .4-to-.5 method comparison passed; rendered headset colour and passthrough remain untested.
 
 2.7.1.4 also checks the game's controller assignment and tracking subscription. Persistent mismatches use the native manager's role assignment, native tracker subscription, or original model loading to initialize missing gameplay tools. These actions require a real valid pose, available input, no application pause and no controller focus lock. A fault must persist for two seconds; actions have a five-second cooldown and a three-attempt incident budget, reset after five continuous healthy seconds. Invalid roles, disconnection, invalid poses, dashboards and locks wait without consuming the budget. Device indices and headset/streaming brands are not hardcoded. Healthy controllers remain untouched. Existing model state and coroutine behavior are retained.
 
