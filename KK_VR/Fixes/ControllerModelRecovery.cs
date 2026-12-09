@@ -22,6 +22,7 @@ namespace KK_VR.Fixes
             internal readonly RecoveryState State = new RecoveryState();
             internal TrackedRoutine Routine;
             internal int StartedFrame;
+            internal bool WaitReported;
         }
 
         private static ControllerModelRecovery active;
@@ -119,6 +120,7 @@ namespace KK_VR.Fixes
             }
             watch.State.Begin(name, Time.realtimeSinceStartup, (int)model.index);
             watch.StartedFrame = Time.frameCount;
+            watch.WaitReported = false;
             TrackedRoutine tracked = null;
             tracked = new TrackedRoutine(routine,
                 delegate { if (watch.Routine == tracked) watch.State.Interrupt(); },
@@ -162,17 +164,19 @@ namespace KK_VR.Fixes
             catch (Exception error) { Logger.LogError("Re-enable recovery failed: " + error); }
         }
 
-        // 只对仍属于当前左右角色、可用且活跃的控制器恢复；菜单夺取输入时等待。
-        private static bool Usable(SteamVR_RenderModel model)
+        // Model assets must load even while a loading overlay/dashboard owns input.
+        // Match the native loader: require a live physical controller, not input focus.
+        private static string BlockedReason(SteamVR_RenderModel model)
         {
-            if (!model.enabled || !model.gameObject.activeInHierarchy || OpenVR.System == null) return false;
+            if (!model.enabled) return "component-disabled";
+            if (!model.gameObject.activeInHierarchy) return "inactive-hierarchy";
+            if (OpenVR.System == null) return "runtime-unavailable";
             uint index = (uint)model.index;
-            if (index == 0 || index == UInt32.MaxValue || !OpenVR.System.IsTrackedDeviceConnected(index)) return false;
-            if (OpenVR.System.GetTrackedDeviceClass(index) != ETrackedDeviceClass.Controller) return false;
+            if (index == 0 || index == UInt32.MaxValue || !OpenVR.System.IsTrackedDeviceConnected(index)) return "disconnected";
+            if (OpenVR.System.GetTrackedDeviceClass(index) != ETrackedDeviceClass.Controller) return "not-physical-controller";
             ETrackedControllerRole role = OpenVR.System.GetControllerRoleForTrackedDeviceIndex(index);
-            if (role != ETrackedControllerRole.LeftHand && role != ETrackedControllerRole.RightHand) return false;
-            return OpenVR.System.GetTrackedDeviceIndexForControllerRole(role) == index
-                && OpenVR.System.IsInputAvailable() && !OpenVR.System.ShouldApplicationPause();
+            if (role != ETrackedControllerRole.LeftHand && role != ETrackedControllerRole.RightHand) return "no-hand-role";
+            return OpenVR.System.GetTrackedDeviceIndexForControllerRole(role) == index ? null : "stale-hand-role";
         }
 
         private bool PrepareRetry(SteamVR_RenderModel model, string reason)
@@ -180,7 +184,15 @@ namespace KK_VR.Fixes
             Watch watch = Find(model, false);
             if (watch == null || !watch.State.Pending) return false;
             bool hadFrames = watch.State.Interrupted || Time.frameCount - watch.StartedFrame >= 30;
-            if (!watch.State.CanRetry(Time.realtimeSinceStartup, hadFrames && Usable(model))) return false;
+            if (!watch.State.CanRetry(Time.realtimeSinceStartup, hadFrames)) return false;
+            string blocked = BlockedReason(model);
+            if (blocked != null)
+            {
+                if (!watch.WaitReported) Logger.LogWarning("Recovery waiting: index=" + (int)model.index + " reason=" + blocked);
+                watch.WaitReported = true;
+                return false;
+            }
+            watch.WaitReported = false;
             if (watch.Routine != null)
             {
                 TrackedRoutine previous = watch.Routine;
@@ -190,7 +202,8 @@ namespace KK_VR.Fixes
             }
             watch.State.Retrying(Time.realtimeSinceStartup);
             setName.Invoke(model, new object[] { null });
-            Logger.LogWarning("Retry " + watch.State.Attempts + "/3: index=" + (int)model.index + " reason=" + reason + " model=" + watch.State.Name);
+            Logger.LogWarning("Retry " + watch.State.Attempts + "/3: index=" + (int)model.index + " reason=" + reason + " model=" + watch.State.Name
+                + " inputAvailable=" + OpenVR.System.IsInputAvailable() + " appPause=" + OpenVR.System.ShouldApplicationPause());
             return true;
         }
 

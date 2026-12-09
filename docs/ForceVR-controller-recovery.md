@@ -1,10 +1,10 @@
 # KK ForceVR controller recovery
 
-Based on KK_VR 2.7.1 (`90b37eb999ae136ec77e14c82e3a039b174fc1de`); the patched KK plugin is 2.7.1.1.
+Based on KK_VR 2.7.1 (`90b37eb999ae136ec77e14c82e3a039b174fc1de`); the patched KK plugin is 2.7.1.2.
 
 Fixes interrupted controller model loading during Steam Link startup, where missing native completion callbacks leave gameplay tools unavailable.
 
-Changes: `KK_VR/VRPlugin.cs` starts the recovery component and adds the version suffix; `KK_VR/Fixes/ControllerModelRecovery.cs` retries the original model loader at most three times per model/device. Recovery waits for an active, connected controller with the correct role and available input; healthy models are untouched.
+Changes: `KK_VR/VRPlugin.cs` starts the recovery component and adds the version suffix; `KK_VR/Fixes/ControllerModelRecovery.cs` retries the original model loader at most three times per model/device. Recovery requires an active, connected physical controller with the current hand role; model assets can load while a loading overlay or dashboard owns input. Waiting reasons and retry input/pause state are logged; healthy models are untouched.
 
 Controller bindings, configuration, KKS and the original VRGIN remain unchanged. No forced tool activation or synthetic success events. Recovery requires the supported official 2.7.1 VRGIN hash.
 
