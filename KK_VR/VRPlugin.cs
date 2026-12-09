@@ -27,7 +27,7 @@ namespace KK_VR
     {
         public const string GUID = "kk.vr.game";
         public const string Name = "MainGameVR";
-        public const string Version = Constants.Version;
+        public const string Version = Constants.Version + ".1";
 
         internal static new ManualLogSource Logger;
 
@@ -40,6 +40,7 @@ namespace KK_VR
             if (Environment.CommandLine.Contains("--vr") || SteamVRDetector.IsRunning)
             {
                 BepInExVrLogBackend.ApplyYourself();
+                gameObject.AddComponent<ControllerModelRecovery>();
                 StartCoroutine(LoadDevice(settings));
             }
             CrossFader.Initialize(Config, enabled);
