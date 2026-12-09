@@ -27,7 +27,7 @@ namespace KK_VR
     {
         public const string GUID = "kk.vr.game";
         public const string Name = "MainGameVR";
-        public const string Version = Constants.Version + ".3";
+        public const string Version = Constants.Version + ".4";
 
         internal static new ManualLogSource Logger;
 

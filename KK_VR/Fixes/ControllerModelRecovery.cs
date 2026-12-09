@@ -1,12 +1,13 @@
 // Controller-model recovery integrated from the locally play-tested KK_VR 2.7.1 patch.
 // Upstream: https://github.com/IllusionMods/KKS_VR/tree/90b37eb999ae136ec77e14c82e3a039b174fc1de
-// Does not force tool enable, synthesize success, or change input/focus. VRGIN remains hash-gated.
+// Reuses native assignment/loading; no synthetic success or input remapping. VRGIN remains hash-gated.
 using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Threading;
 using HarmonyLib;
 using UnityEngine;
 using Valve.VR;
@@ -19,7 +20,7 @@ namespace KK_VR.Fixes
     {
         private sealed class Watch
         {
-            internal readonly RecoveryState State = new RecoveryState();
+            internal RecoveryState State = new RecoveryState();
             internal TrackedRoutine Routine;
             internal int StartedFrame;
             internal bool WaitReported;
@@ -31,16 +32,34 @@ namespace KK_VR.Fixes
         private Harmony harmony;
         private MethodInfo updateModel;
         private MethodInfo setName;
+        private MethodInfo rescanDevice;
+        private MethodInfo assignDevice;
+        private MethodInfo restoreFocus;
+        private readonly Dictionary<Controller, ControllerRecoveryState> controllers = new Dictionary<Controller, ControllerRecoveryState>();
+        private readonly Dictionary<Controller, string> lastControllerState = new Dictionary<Controller, string>();
+        private RecoverySessionLog sessionLog;
+        private float nextHeartbeat;
         private float nextCheck;
 
         private void Awake()
         {
+            // 日志失败不影响恢复；每次启动使用独立目录，保留完整插件日志。
+            try
+            {
+                sessionLog = new RecoverySessionLog(BepInEx.Paths.BepInExRootPath, BepInEx.Paths.GameRootPath, VRPlugin.Version);
+                BepInEx.Logging.Logger.Listeners.Add(sessionLog);
+                Logger.LogInfo("Recovery session log: " + sessionLog.DirectoryPath);
+            }
+            catch (Exception error) { Logger.LogWarning("Session logging unavailable: " + error.Message); }
             try
             {
                 RequireHash(typeof(SteamVR_RenderModel).Assembly.Location, "4753cec2d86ebeac4fb198e6d786370386c69fb1eee5f1cc044a224b67f96643");
                 updateModel = Required(typeof(SteamVR_RenderModel), "UpdateModel", Type.EmptyTypes);
                 setName = AccessTools.PropertySetter(typeof(SteamVR_RenderModel), "renderModelName");
                 if (setName == null) throw new MissingMethodException("renderModelName setter");
+                rescanDevice = Required(typeof(SteamVR_ControllerManager), "OnDeviceConnected", new Type[] { typeof(int), typeof(bool) });
+                assignDevice = Required(typeof(SteamVR_ControllerManager), "SetTrackedDeviceIndex", new Type[] { typeof(int), typeof(uint) });
+                restoreFocus = Required(typeof(SteamVR_ControllerManager), "OnInputFocus", new Type[] { typeof(bool) });
                 active = this;
                 harmony = new Harmony("kk.vr.game.controller-model-recovery");
                 Patch(typeof(SteamVR_RenderModel), "SetModelAsync", new Type[] { typeof(string) }, "WrapModelLoad", false);
@@ -198,8 +217,11 @@ namespace KK_VR.Fixes
 
         private void Update()
         {
+            if (sessionLog != null) sessionLog.Tick(Time.realtimeSinceStartup);
             if (active != this || Time.realtimeSinceStartup < nextCheck) return;
             nextCheck = Time.realtimeSinceStartup + 0.5f;
+            try { CheckControllers(); }
+            catch (Exception error) { Logger.LogError("Controller readiness check failed: " + error); }
             foreach (SteamVR_RenderModel model in new List<SteamVR_RenderModel>(watches.Keys))
             {
                 if (model == null) { watches.Remove(model); continue; }
@@ -218,17 +240,284 @@ namespace KK_VR.Fixes
             }
         }
 
+        // 仅检查本游戏拥有的控制器；沿用锁定VRGIN的角色分配和追踪订阅。
+        private void CheckControllers()
+        {
+            bool heartbeat = Time.realtimeSinceStartup >= nextHeartbeat;
+            if (heartbeat) nextHeartbeat = Time.realtimeSinceStartup + 10f;
+            foreach (Controller owner in new List<Controller>(controllers.Keys))
+                if (owner == null) { controllers.Remove(owner); lastControllerState.Remove(owner); }
+            SteamVR_ControllerManager[] managers = FindObjectsOfType<SteamVR_ControllerManager>();
+            if (heartbeat && managers.Length == 0) Logger.LogInfo("Controller status: waiting-for-controller-manager");
+            foreach (SteamVR_ControllerManager manager in managers)
+            {
+                if (!manager.isActiveAndEnabled) continue;
+                CheckController(manager, manager.left, ETrackedControllerRole.LeftHand, heartbeat);
+                CheckController(manager, manager.right, ETrackedControllerRole.RightHand, heartbeat);
+            }
+        }
+
+        private void CheckController(SteamVR_ControllerManager manager, GameObject target, ETrackedControllerRole role, bool heartbeat)
+        {
+            if (target == null) return;
+            Controller owner = target.GetComponent<Controller>();
+            if (owner == null || owner.Tracking == null || owner.Model == null || owner.ActiveTool == null
+                || owner.ActiveTool.GetType().FullName != "KK_VR.Controls.GameplayTool") return;
+            CVRSystem system = OpenVR.System;
+            uint wanted = system == null ? UInt32.MaxValue : system.GetTrackedDeviceIndexForControllerRole(role);
+            bool valid = IsPhysicalRole(system, wanted, role);
+            Watch watch = Find(owner.Model, false);
+            ControllerSnapshot snapshot = new ControllerSnapshot
+            {
+                DeviceIndex = valid ? (int)wanted : -1, RoleValid = valid, PoseValid = valid && HasPose(wanted),
+                Active = target.activeInHierarchy,
+                IndexMatches = valid && (uint)owner.Tracking.index == wanted && (uint)owner.Model.index == wanted,
+                TrackingEnabled = owner.Tracking.enabled, TrackingValid = owner.Tracking.isValid,
+                ToolEnabled = owner.ActiveTool.enabled, ModelPending = watch != null && watch.State.Pending,
+                InputAvailable = system != null && system.IsInputAvailable(), Paused = system == null || system.ShouldApplicationPause(),
+                Locked = !owner.CanAcquireFocus()
+            };
+            ControllerRecoveryState state;
+            if (!controllers.TryGetValue(owner, out state)) controllers.Add(owner, state = new ControllerRecoveryState());
+            string status = role + " desired=" + wanted + " tracker=" + (int)owner.Tracking.index + " model=" + (int)owner.Model.index
+                + " role=" + valid + " pose=" + snapshot.PoseValid + " active=" + snapshot.Active + " trackingEnabled=" + snapshot.TrackingEnabled
+                + " trackingValid=" + snapshot.TrackingValid + " tool=" + snapshot.ToolEnabled + " modelPending=" + snapshot.ModelPending
+                + " input=" + snapshot.InputAvailable + " paused=" + snapshot.Paused + " locked=" + snapshot.Locked + " fault=" + snapshot.Fault;
+            string previous;
+            if (heartbeat || !lastControllerState.TryGetValue(owner, out previous) || previous != status)
+            {
+                Logger.LogInfo("Controller status: " + status + " repairs=" + state.Attempts);
+                lastControllerState[owner] = status;
+            }
+            if (!state.TryRepair(snapshot, Time.realtimeSinceStartup)) return;
+            Logger.LogWarning("Controller repair " + state.Attempts + "/3: " + status);
+            RepairController(manager, owner, role, snapshot);
+        }
+
+        private static bool IsPhysicalRole(CVRSystem system, uint index, ETrackedControllerRole role)
+        {
+            return system != null && index > 0 && index < OpenVR.k_unMaxTrackedDeviceCount
+                && system.IsTrackedDeviceConnected(index) && system.GetTrackedDeviceClass(index) == ETrackedDeviceClass.Controller
+                && system.GetControllerRoleForTrackedDeviceIndex(index) == role
+                && system.GetTrackedDeviceIndexForControllerRole(role) == index;
+        }
+
+        private static bool HasPose(uint index)
+        {
+            SteamVR_Render render = SteamVR_Render.instance;
+            return render != null && render.poses != null && index < render.poses.Length
+                && render.poses[index].bDeviceIsConnected && render.poses[index].bPoseIsValid;
+        }
+
+        private void RepairController(SteamVR_ControllerManager manager, Controller owner, ETrackedControllerRole role, ControllerSnapshot snapshot)
+        {
+            CVRSystem system = OpenVR.System;
+            uint index = (uint)snapshot.DeviceIndex;
+            // 动作前重新确认设备、位姿和输入所有权；不伪造设备、回调或手柄坐标。
+            if (!IsPhysicalRole(system, index, role) || !HasPose(index) || !system.IsInputAvailable()
+                || system.ShouldApplicationPause() || !owner.CanAcquireFocus()) return;
+            switch (snapshot.Fault)
+            {
+                case ControllerFault.Binding:
+                    int slot = manager.objects == null ? -1 : Array.IndexOf(manager.objects, owner.gameObject);
+                    if (slot < 0) return;
+                    restoreFocus.Invoke(manager, new object[] { true });
+                    assignDevice.Invoke(manager, new object[] { slot, UInt32.MaxValue });
+                    rescanDevice.Invoke(manager, new object[] { (int)index, true });
+                    manager.Refresh();
+                    if (!owner.Tracking.enabled) owner.Tracking.enabled = true;
+                    break;
+                case ControllerFault.TrackingDisabled:
+                case ControllerFault.TrackingInvalid:
+                    owner.Tracking.enabled = false;
+                    owner.Tracking.enabled = true;
+                    break;
+                case ControllerFault.ToolUnavailable:
+                    Watch watch = Find(owner.Model, true);
+                    if (watch == null || watch.State.Pending) return;
+                    string name = owner.Model.renderModelName;
+                    if (String.IsNullOrEmpty(name)) { updateModel.Invoke(owner.Model, null); return; }
+                    watch.State = new RecoveryState();
+                    watch.State.Begin(name, Time.realtimeSinceStartup, snapshot.DeviceIndex);
+                    watch.State.Interrupt();
+                    watch.StartedFrame = Time.frameCount;
+                    break;
+            }
+        }
+
         private void OnDestroy()
         {
             if (harmony != null) harmony.UnpatchSelf();
             if (active == this) active = null;
             watches.Clear();
+            if (sessionLog != null)
+            {
+                BepInEx.Logging.Logger.Listeners.Remove(sessionLog);
+                sessionLog.Dispose();
+            }
         }
     }
 }
 
 namespace KK_VR.Fixes
 {
+    // 可脱离Unity运行的判定策略；无效角色、实际位姿或输入占用期间只观察。
+    internal enum ControllerFault { Healthy, Waiting, Binding, TrackingDisabled, TrackingInvalid, ToolUnavailable }
+
+    internal struct ControllerSnapshot
+    {
+        internal int DeviceIndex;
+        internal bool RoleValid, PoseValid, Active, IndexMatches, TrackingEnabled, TrackingValid;
+        internal bool ToolEnabled, ModelPending, InputAvailable, Paused, Locked;
+        internal bool Ready { get { return RoleValid && PoseValid && InputAvailable && !Paused && !Locked; } }
+        internal ControllerFault Fault
+        {
+            get
+            {
+                if (!RoleValid || !PoseValid) return ControllerFault.Waiting;
+                if (!Active || !IndexMatches) return ControllerFault.Binding;
+                if (!TrackingEnabled) return ControllerFault.TrackingDisabled;
+                if (!TrackingValid) return ControllerFault.TrackingInvalid;
+                if (ModelPending) return ControllerFault.Waiting;
+                return ToolEnabled ? ControllerFault.Healthy : ControllerFault.ToolUnavailable;
+            }
+        }
+    }
+
+    internal sealed class ControllerRecoveryState
+    {
+        internal int Attempts;
+        private int deviceIndex = -1;
+        private ControllerFault fault;
+        private double faultSince = Double.NaN, healthySince = Double.NaN, nextAttempt;
+
+        internal bool TryRepair(ControllerSnapshot snapshot, double now)
+        {
+            if (snapshot.RoleValid && snapshot.DeviceIndex > 0 && snapshot.DeviceIndex != deviceIndex)
+            {
+                deviceIndex = snapshot.DeviceIndex;
+                Attempts = 0;
+                nextAttempt = 0;
+                faultSince = healthySince = Double.NaN;
+            }
+            if (!snapshot.Ready)
+            {
+                faultSince = healthySince = Double.NaN;
+                return false;
+            }
+            ControllerFault current = snapshot.Fault;
+            if (current == ControllerFault.Healthy)
+            {
+                faultSince = Double.NaN;
+                if (Double.IsNaN(healthySince)) healthySince = now;
+                if (now - healthySince >= 5) { Attempts = 0; nextAttempt = 0; }
+                return false;
+            }
+            healthySince = Double.NaN;
+            if (current == ControllerFault.Waiting) { faultSince = Double.NaN; return false; }
+            if (current != fault || Double.IsNaN(faultSince)) { fault = current; faultSince = now; }
+            if (now - faultSince < 2 || now < nextAttempt || Attempts >= 3) return false;
+            Attempts++;
+            nextAttempt = now + 5;
+            return true;
+        }
+    }
+
+    // 每次启动独立落盘；后台复制游戏日志，主线程不等待大文件IO，也不清理旧记录。
+    internal sealed class RecoverySessionLog : BepInEx.Logging.ILogListener
+    {
+        internal readonly string DirectoryPath;
+        private readonly string bepRoot, gameRoot;
+        private readonly object sync = new object();
+        private StreamWriter writer;
+        private float nextSnapshot, startedAt = -1;
+        private int copying;
+
+        internal RecoverySessionLog(string bepRoot, string gameRoot, string version)
+        {
+            this.bepRoot = bepRoot;
+            this.gameRoot = gameRoot;
+            DirectoryPath = Path.Combine(Path.Combine(bepRoot, "ForceVRRecoverySessions"),
+                DateTime.UtcNow.ToString("yyyyMMdd-HHmmssfff") + "Z-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(DirectoryPath);
+            writer = new StreamWriter(new FileStream(Path.Combine(DirectoryPath, "session.log"), FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite), new System.Text.UTF8Encoding(false));
+            writer.AutoFlush = true;
+            Write("ForceVR " + version + "; UTC timestamps; full BepInEx events; previous sessions retained.");
+        }
+
+        public void LogEvent(object sender, BepInEx.Logging.LogEventArgs args)
+        {
+            try { Write(args.ToStringLine()); }
+            catch { /* 日志序列化失败不传播到游戏的日志调用方。 */ }
+        }
+
+        private void Write(string text)
+        {
+            lock (sync)
+            {
+                if (writer == null) return;
+                try { writer.WriteLine(DateTime.UtcNow.ToString("o") + " " + text); }
+                catch { try { writer.Dispose(); } catch { } writer = null; }
+            }
+        }
+
+        internal void Tick(float now)
+        {
+            if (now < nextSnapshot || Interlocked.CompareExchange(ref copying, 1, 0) != 0) return;
+            if (startedAt < 0) startedAt = now;
+            nextSnapshot = now + (now - startedAt < 120 ? 10 : 60);
+            try
+            {
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try { CaptureSnapshots(); }
+                    finally { Interlocked.Exchange(ref copying, 0); }
+                });
+            }
+            catch { Interlocked.Exchange(ref copying, 0); }
+        }
+
+        internal void CaptureSnapshots()
+        {
+            Snapshot(Path.Combine(bepRoot, "LogOutput.log"), "LogOutput-latest.log");
+            Snapshot(Path.Combine(gameRoot, "output_log.txt"), "output_log-latest.txt");
+        }
+
+        private void Snapshot(string source, string name)
+        {
+            try
+            {
+                // 固定本次读取长度，防止持续写入的源文件令复制永不结束。
+                using (FileStream input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (FileStream output = new FileStream(Path.Combine(DirectoryPath, name), FileMode.Create, FileAccess.Write, FileShare.Read))
+                {
+                    long remaining = input.Length;
+                    byte[] buffer = new byte[65536];
+                    while (remaining > 0)
+                    {
+                        int count = input.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
+                        if (count == 0) break;
+                        output.Write(buffer, 0, count);
+                        remaining -= count;
+                    }
+                    Write("Snapshot " + name + ": bytes=" + output.Position);
+                }
+            }
+            catch (Exception error) { Write("Snapshot " + name + " unavailable: " + error.Message); }
+        }
+
+        public void Dispose()
+        {
+            Write("Session listener stopped; latest game snapshots are periodic, not guaranteed final at process exit.");
+            lock (sync)
+            {
+                if (writer == null) return;
+                try { writer.Dispose(); } catch { }
+                writer = null;
+            }
+        }
+    }
+
     internal sealed class RecoveryState
     {
         internal const int MaximumRetries = 3;
