@@ -47,7 +47,6 @@ namespace KK_VR.Fixes
                 Patch(typeof(SteamVR_RenderModel), "SetModel", new Type[] { typeof(string) }, "ModelBuilt", false);
                 Patch(typeof(SteamVR_RenderModel), "OnDisable", Type.EmptyTypes, "ModelDisabled", true);
                 Patch(typeof(SteamVR_RenderModel), "OnEnable", Type.EmptyTypes, "ModelEnabled", true);
-                Patch(typeof(Controller), "_OnRenderModelLoaded", new Type[] { typeof(SteamVR_RenderModel), typeof(bool) }, "CallbackObserved", false);
                 Logger.LogInfo("Recovery hooks installed; maxRetries=3, timeout=10s; integrated into MainGameVR; original VRGIN unchanged.");
             }
             catch (Exception error)
@@ -139,15 +138,6 @@ namespace KK_VR.Fixes
             Logger.LogInfo("Native model build: index=" + (int)__instance.index + " success=" + __result + " model=" + __0);
         }
 
-        private static void CallbackObserved(Controller __instance, SteamVR_RenderModel __0, bool __1)
-        {
-            if (active == null || __0 == null || __instance.Model != __0) return;
-            Watch watch = active.Find(__0, false);
-            if (watch == null) return;
-            watch.State.CallbackReceived = true;
-            Logger.LogInfo("Original controller callback observed: index=" + (int)__0.index + " success=" + __1);
-        }
-
         private static void ModelDisabled(SteamVR_RenderModel __instance)
         {
             if (active == null) return;
@@ -202,8 +192,7 @@ namespace KK_VR.Fixes
             }
             watch.State.Retrying(Time.realtimeSinceStartup);
             setName.Invoke(model, new object[] { null });
-            Logger.LogWarning("Retry " + watch.State.Attempts + "/3: index=" + (int)model.index + " reason=" + reason + " model=" + watch.State.Name
-                + " inputAvailable=" + OpenVR.System.IsInputAvailable() + " appPause=" + OpenVR.System.ShouldApplicationPause());
+            Logger.LogWarning("Retry " + watch.State.Attempts + "/3: index=" + (int)model.index + " reason=" + reason + " model=" + watch.State.Name);
             return true;
         }
 
@@ -248,17 +237,10 @@ namespace KK_VR.Fixes
         internal string Name;
         internal int DeviceIndex = -1;
         internal bool Pending;
-        internal bool Completed;
         internal bool Interrupted;
-        internal bool CallbackReceived;
         internal bool ExhaustionReported;
         internal int Attempts;
         internal double StartedAt;
-
-        internal void Begin(string name, double now)
-        {
-            Begin(name, now, -1);
-        }
 
         internal void Begin(string name, double now, int deviceIndex)
         {
@@ -270,16 +252,13 @@ namespace KK_VR.Fixes
                 ExhaustionReported = false;
             }
             Pending = true;
-            Completed = false;
             Interrupted = false;
-            CallbackReceived = false;
             StartedAt = now;
         }
 
         internal void Finish(string name, bool success)
         {
             if (!String.Equals(Name, name, StringComparison.Ordinal)) return;
-            Completed = success;
             Pending = !success;
             Interrupted = !success;
         }
@@ -291,7 +270,7 @@ namespace KK_VR.Fixes
 
         internal bool CanRetry(double now, bool usable)
         {
-            if (!usable || !Pending || Completed || Attempts >= MaximumRetries) return false;
+            if (!usable || !Pending || Attempts >= MaximumRetries) return false;
             double elapsed = now - StartedAt;
             return elapsed >= (Interrupted ? RetryGrace : LoadTimeout);
         }
